@@ -1,0 +1,78 @@
+name: 매일 아침 판정
+on:
+  schedule:            # UTC. 한국 시각 06:41, 그리고 첫 실행이 빠지거나 실패한 날을 위한 07:23
+    - cron: "41 21 * * *"
+    - cron: "23 22 * * *"
+  workflow_dispatch:   # Actions 화면의 Run workflow 버튼. 오늘 이미 보냈어도 다시 보낸다
+permissions:
+  contents: write      # 판정 기록 저장(60일 동안 활동이 없으면 예약이 꺼지는 것도 막는다)
+  pages: write
+  id-token: write
+concurrency:
+  group: daily
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: 오늘 이미 보냈는지 확인
+        id: today
+        run: |
+          day=$(TZ=Asia/Seoul date +%F)
+          echo "day=$day" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$(cat last_sent 2>/dev/null)" = "$day" ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; fi
+      - name: 판정 계산과 대시보드 만들기
+        if: steps.today.outputs.skip != 'true'
+        run: python3 tripod.py --build site
+      - uses: actions/upload-pages-artifact@v5
+        id: upload
+        if: steps.today.outputs.skip != 'true'
+        continue-on-error: true
+        with:
+          path: site
+      - uses: actions/deploy-pages@v5
+        id: page
+        if: steps.today.outputs.skip != 'true' && steps.upload.outcome == 'success'
+        continue-on-error: true
+      - name: 텔레그램 발송
+        if: steps.today.outputs.skip != 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DASHBOARD_URL: ${{ steps.page.outputs.page_url || format('https://{0}.github.io/{1}/', github.repository_owner, github.event.repository.name) }}
+          PAGE_OK: ${{ steps.page.outcome == 'success' }}
+        run: python3 tripod.py --send message.json
+      - name: 판정 기록 저장
+        if: steps.today.outputs.skip != 'true'
+        continue-on-error: true
+        env:
+          DAY: ${{ steps.today.outputs.day }}
+        run: |
+          echo "$DAY" > last_sent
+          python3 - <<'PY'
+          import json, os
+          m = json.load(open("message.json", encoding="utf-8")); f = "history.csv"
+          rows = open(f, encoding="utf-8").read().splitlines()[1:] if os.path.exists(f) else []
+          rows = [r for r in rows if not r.startswith(m["date"])] + [f'{m["date"]},{m["v2"]},{m["v1"]}']
+          open(f, "w", encoding="utf-8").write("\n".join(["미국 종가일,2.0,1.0"] + sorted(rows)) + "\n")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add last_sent history.csv
+          git diff --cached --quiet || git commit -m "판정 기록 $DAY"
+          git push
+      - name: 실패 알림
+        if: failure()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          AGAIN: ${{ github.event.schedule == '41 21 * * *' && '7시 23분쯤 한 번 더 시도해요.' || '' }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -f fail.txt ]; then why="오늘 판정을 계산하지 못했어요. 이유: $(cat fail.txt)"; else why="아침 자동 실행 중 일부가 실패했어요."; fi
+          python3 tripod.py --note "[트라이팟] $why 단계를 추측해서 보내지 않아요. $AGAIN 기록: $RUN"
